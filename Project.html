@@ -1,0 +1,1169 @@
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse
+from bs4 import BeautifulSoup
+import json
+import httpx
+import re
+from typing import Dict, List, Any
+
+# Initialize FastAPI app
+app = FastAPI(title="AI Test Case Generator")
+
+# ============================================================================
+# HTML PROCESSING FUNCTIONS
+# ============================================================================
+
+def extract_ui_elements(html_content: str) -> Dict[str, Any]:
+    """
+    Parse HTML content and extract UI elements.
+    Extracts input fields, buttons, and links.
+    """
+    try:
+        soup = BeautifulSoup(html_content, 'html.parser')
+        
+        # Extract input fields
+        inputs = []
+        for input_field in soup.find_all('input'):
+            input_data = {
+                'type': input_field.get('type', 'text'),
+                'id': input_field.get('id', ''),
+                'name': input_field.get('name', ''),
+                'placeholder': input_field.get('placeholder', ''),
+            }
+            inputs.append(input_data)
+        
+        # Extract buttons
+        buttons = []
+        for button in soup.find_all(['button', 'input[type="button"]']):
+            if button.name == 'button':
+                button_data = {
+                    'text': button.get_text(strip=True),
+                    'id': button.get('id', ''),
+                    'class': button.get('class', []),
+                    'type': button.get('type', 'button'),
+                }
+            else:
+                button_data = {
+                    'text': button.get('value', ''),
+                    'id': button.get('id', ''),
+                    'type': button.get('type', 'button'),
+                }
+            buttons.append(button_data)
+        
+        # Extract links
+        links = []
+        for link in soup.find_all('a'):
+            link_data = {
+                'text': link.get_text(strip=True),
+                'href': link.get('href', ''),
+                'id': link.get('id', ''),
+            }
+            links.append(link_data)
+        
+        return {
+            'inputs': inputs,
+            'buttons': buttons,
+            'links': links,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"HTML parsing error: {str(e)}")
+
+
+# ============================================================================
+# LLM INTEGRATION (OLLAMA)
+# ============================================================================
+
+async def call_ollama_api(prompt: str) -> str:
+    """
+    Call Ollama API (TinyLlama model) to generate test cases.
+    Ensures the response is valid JSON.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            response = await client.post(
+                "http://localhost:11434/api/generate",
+                json={
+                    "model": "tinyllama",
+                    "prompt": prompt,
+                    "stream": False,
+                    "format": "json"  # Request JSON output format
+                }
+            )
+            
+            if response.status_code != 200:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Ollama API error: {response.status_code}"
+                )
+            
+            result = response.json()
+            return result.get('response', '')
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not connect to Ollama. Please ensure Ollama is running at http://localhost:11434"
+        )
+    except httpx.TimeoutException:
+        raise HTTPException(
+            status_code=504,
+            detail="Ollama API request timed out. The model may be too busy or not responding."
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Ollama API error: {str(e)}")
+
+
+def extract_json(text: str) -> Dict[str, Any] | None:
+    """
+    Extract JSON from LLM response text.
+    Tries multiple approaches to extract valid JSON.
+    """
+    if not text:
+        return None
+    
+    try:
+        # Try direct parsing first
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    
+    try:
+        # Try to extract JSON block using regex
+        match = re.search(r'\{.*\}', text, re.DOTALL)
+        if match:
+            return json.loads(match.group())
+    except (json.JSONDecodeError, ValueError):
+        pass
+    
+    return None
+
+
+def is_valid_value(value: Any) -> bool:
+    """
+    Check if a value is valid (not N/A, unknown, empty, or None).
+    """
+    if value is None:
+        return False
+    
+    value_str = str(value).strip().lower()
+    
+    # Reject bad values
+    bad_values = ['n/a', 'unknown', 'none', '', 'null', 'undefined']
+    return value_str not in bad_values and len(value_str) > 0
+
+
+def clean_value(value: Any, default: str = "") -> str:
+    """
+    Clean and validate a value, returning default if invalid.
+    """
+    if not is_valid_value(value):
+        return default
+    return str(value).strip()
+
+
+def normalize_test_case(test_item: Any) -> Dict[str, Any] | None:
+    """
+    Normalize a test case item from LLM output into standard format.
+    Handles various field name variations and cleans bad values.
+    """
+    if not isinstance(test_item, dict):
+        return None
+    
+    # Extract title (handle variations and clean bad values)
+    title = None
+    for key in ['title', 'name', 'test_title', 'testTitle']:
+        val = test_item.get(key)
+        if is_valid_value(val):
+            title = clean_value(val)
+            break
+    
+    # If no valid title found, use default
+    if not title:
+        title = "Generated Test Case"
+    
+    # Extract description (clean bad values)
+    description = None
+    for key in ['description', 'desc', 'summary', 'detail']:
+        val = test_item.get(key)
+        if is_valid_value(val):
+            description = clean_value(val)
+            break
+    
+    # Default description if missing
+    if not description:
+        description = "Valid test scenario"
+    
+    # Extract and normalize steps
+    steps_raw = None
+    for key in ['steps', 'test_steps', 'actions', 'steps_to_follow']:
+        val = test_item.get(key)
+        if val:
+            steps_raw = val
+            break
+    
+    # Convert steps to list of valid strings
+    steps = []
+    if isinstance(steps_raw, list):
+        steps = [str(s).strip() for s in steps_raw if is_valid_value(s)]
+    elif isinstance(steps_raw, str) and is_valid_value(steps_raw):
+        # Split by common delimiters if it's a string
+        steps = [s.strip() for s in steps_raw.split('\n') if is_valid_value(s)]
+    
+    # If no valid steps, add default
+    if not steps:
+        steps = ['Open page', 'Perform action', 'Verify result']
+    
+    # Extract expected result (clean bad values)
+    expected_result = None
+    for key in ['expectedResult', 'expected_result', 'expected_output', 'result', 'expectedBehavior']:
+        val = test_item.get(key)
+        if is_valid_value(val):
+            expected_result = clean_value(val)
+            break
+    
+    # Default expected result if missing
+    if not expected_result:
+        expected_result = "Expected behavior occurs"
+    
+    # Extract type (clean bad values)
+    test_type = None
+    for key in ['type', 'test_type', 'testType']:
+        val = test_item.get(key)
+        if is_valid_value(val):
+            test_type = clean_value(val)
+            break
+    
+    # Default type if missing
+    if not test_type:
+        test_type = 'Functional'
+    
+    return {
+        'title': title,
+        'type': test_type,
+        'description': description,
+        'steps': steps,
+        'expectedResult': expected_result
+    }
+
+
+def normalize_llm_output(parsed_data: Dict[str, Any], raw_output: str = "") -> Dict[str, Any]:
+    """
+    Transform LLM output into standard format expected by frontend.
+    Handles variations in field names, cleans bad values (N/A, unknown, etc).
+    Always returns valid structure with testCases, edgeCases, code.
+    NEVER returns empty arrays or bad values.
+    """
+    if not isinstance(parsed_data, dict):
+        parsed_data = {}
+    
+    # Initialize result structure
+    result = {
+        "testCases": [],
+        "edgeCases": [],
+        "code": ""
+    }
+    
+    print("\n" + "="*80)
+    print("NORMALIZATION DEBUG:")
+    print(f"PARSED INPUT: {parsed_data}")
+    print("="*80)
+    
+    # Extract test cases (handle all field name variations)
+    test_cases_raw = None
+    for key in ['testCases', 'testCase', 'test_cases', 'tests', 'test_list', 'testList']:
+        if key in parsed_data:
+            test_cases_raw = parsed_data[key]
+            if test_cases_raw:
+                print(f"✓ Found test cases using key: {key}")
+                break
+    
+    if not test_cases_raw:
+        test_cases_raw = []
+    
+    print(f"Raw test cases count: {len(test_cases_raw) if isinstance(test_cases_raw, list) else 'not a list'}")
+    
+    # Normalize each test case
+    if isinstance(test_cases_raw, list):
+        for idx, test_item in enumerate(test_cases_raw):
+            normalized = normalize_test_case(test_item)
+            if normalized:
+                result['testCases'].append(normalized)
+                print(f"  ✓ [{idx}] Test case added: '{normalized['title']}'")
+            else:
+                print(f"  ✗ [{idx}] Test case skipped (invalid)")
+    
+    # Extract edge cases (handle all field name variations)
+    edge_cases_raw = None
+    for key in ['edgeCases', 'edge_cases', 'edgeCase', 'edge_case_list', 'edgeCaseList']:
+        if key in parsed_data:
+            edge_cases_raw = parsed_data[key]
+            if edge_cases_raw:
+                print(f"✓ Found edge cases using key: {key}")
+                break
+    
+    if not edge_cases_raw:
+        edge_cases_raw = []
+    
+    print(f"Raw edge cases count: {len(edge_cases_raw) if isinstance(edge_cases_raw, list) else 'not a list'}")
+    
+    # Normalize edge cases
+    if isinstance(edge_cases_raw, list):
+        for idx, edge_item in enumerate(edge_cases_raw):
+            if isinstance(edge_item, dict):
+                edge_title = None
+                edge_desc = None
+                
+                # Try to extract title
+                for key in ['title', 'name', 'edge_title', 'edgeTitle']:
+                    val = edge_item.get(key)
+                    if is_valid_value(val):
+                        edge_title = clean_value(val)
+                        break
+                
+                # Try to extract description
+                for key in ['description', 'desc', 'detail', 'explanation']:
+                    val = edge_item.get(key)
+                    if is_valid_value(val):
+                        edge_desc = clean_value(val)
+                        break
+                
+                # Use title as description if description is missing
+                if not edge_desc and edge_title:
+                    edge_desc = edge_title
+                
+                if edge_title and edge_desc:
+                    result['edgeCases'].append({
+                        'title': edge_title,
+                        'description': edge_desc
+                    })
+                    print(f"  ✓ [{idx}] Edge case added: '{edge_title}'")
+                else:
+                    print(f"  ✗ [{idx}] Edge case skipped (invalid title/desc)")
+            
+            elif isinstance(edge_item, str) and is_valid_value(edge_item):
+                # Handle string edge cases (simple format: "Title: Description")
+                edge_str = clean_value(edge_item)
+                if ':' in edge_str:
+                    title, desc = edge_str.split(':', 1)
+                    result['edgeCases'].append({
+                        'title': title.strip(),
+                        'description': desc.strip()
+                    })
+                    print(f"  ✓ [{idx}] Edge case added: '{title.strip()}'")
+                else:
+                    # No description separator, use string as title
+                    result['edgeCases'].append({
+                        'title': edge_str,
+                        'description': edge_str
+                    })
+                    print(f"  ✓ [{idx}] Edge case added: '{edge_str}'")
+            else:
+                print(f"  ✗ [{idx}] Edge case skipped (invalid type or bad value)")
+    
+    # Extract code (handle all field name variations)
+    code_raw = None
+    for key in ['code', 'test_code', 'testCode', 'playwright_code', 'playwrightCode']:
+        if key in parsed_data:
+            code_raw = parsed_data[key]
+            if is_valid_value(code_raw):
+                print(f"✓ Found code using key: {key}")
+                break
+    
+    # Use raw output if no code found
+    if not code_raw:
+        code_raw = raw_output if is_valid_value(raw_output) else None
+        if code_raw:
+            print(f"✓ Using raw output as code")
+    
+    # Set code, ensuring it's a string and not a bad value
+    if code_raw and is_valid_value(code_raw):
+        result['code'] = str(code_raw)
+        print(f"✓ Code set ({len(result['code'])} chars)")
+    else:
+        result['code'] = "// Sample Playwright test"
+        print(f"⚠ Code invalid - using placeholder")
+    
+    # CRITICAL: Never return empty arrays
+    if not result['testCases']:
+        print("\n⚠⚠⚠ WARNING: No valid test cases found - adding fallback")
+        result['testCases'] = [
+            {
+                'title': 'Basic Test Case',
+                'type': 'Functional',
+                'description': 'Test the basic functionality of the form',
+                'steps': ['Navigate to form', 'Fill in required fields', 'Submit form'],
+                'expectedResult': 'Form should submit successfully'
+            }
+        ]
+    
+    if not result['edgeCases']:
+        print("⚠⚠⚠ WARNING: No valid edge cases found - adding defaults")
+        result['edgeCases'] = [
+            {
+                'title': 'Empty Input Fields',
+                'description': 'System should handle empty or missing input fields'
+            },
+            {
+                'title': 'Invalid Input Format',
+                'description': 'System should validate and reject invalid input'
+            },
+            {
+                'title': 'Very Long Input',
+                'description': 'System should handle extremely long input strings'
+            }
+        ]
+    
+    # Final validation - ensure code is not bad value
+    if not is_valid_value(result['code']):
+        print("⚠ Code value is invalid - using placeholder")
+        result['code'] = "// Sample Playwright test"
+    
+    print("\n" + "="*80)
+    print("FINAL RESULT:")
+    print(f"  testCases: {len(result['testCases'])} items")
+    print(f"  edgeCases: {len(result['edgeCases'])} items")
+    print(f"  code: {len(result['code'])} chars")
+    print("="*80 + "\n")
+    
+    return result
+
+
+def generate_prompt(ui_elements: Dict[str, Any], user_story: str) -> str:
+    """
+    Generate a prompt for the LLM that enforces strict JSON output.
+    Instructs the model to act as a senior QA engineer.
+    """
+    # Prepare UI data in a simple format
+    ui_data = f"""INPUT FIELDS:
+{json.dumps(ui_elements['inputs'], indent=2)}
+
+BUTTONS:
+{json.dumps(ui_elements['buttons'], indent=2)}
+
+LINKS:
+{json.dumps(ui_elements['links'], indent=2)}"""
+    
+    prompt = f"""You are a senior QA engineer.
+
+UI Elements:
+{ui_data}
+
+User Story:
+{user_story}
+
+STRICT RULES:
+- Return ONLY valid JSON
+- No explanations
+- No markdown
+- No extra text
+- No code fences
+
+JSON FORMAT (MUST BE VALID):
+{{
+  "testCases": [
+    {{
+      "title": "Test case title",
+      "type": "Functional or Negative",
+      "description": "Detailed description",
+      "steps": ["Step 1", "Step 2"],
+      "expectedResult": "Expected outcome"
+    }}
+  ],
+  "edgeCases": [
+    {{
+      "title": "Edge case title",
+      "description": "Description of edge case"
+    }}
+  ],
+  "code": "// Playwright JavaScript test code"
+}}
+
+Generate:
+- At least 5 realistic test cases (functional + negative)
+- At least 3 edge cases (invalid input, empty fields, long input, security)
+- Complete Playwright JavaScript test code that uses the actual UI element names from the inputs above
+
+IMPORTANT: Reference actual UI element names (like username, password, email, buttons) in your test cases and code."""
+    
+    return prompt
+
+
+async def generate_test_cases(ui_elements: Dict[str, Any], user_story: str) -> Dict[str, Any]:
+    """
+    Generate test cases using the Ollama API.
+    Normalizes output to standard format.
+    Always returns testCases, edgeCases, code.
+    """
+    try:
+        # Generate prompt
+        prompt = generate_prompt(ui_elements, user_story)
+        
+        # Call Ollama API
+        llm_response = await call_ollama_api(prompt)
+        
+        # Debug logging - print raw LLM output
+        print("\n" + "="*80)
+        print("RAW LLM OUTPUT:")
+        print(llm_response)
+        print("="*80 + "\n")
+        
+        # Clean response by removing markdown code blocks
+        cleaned_response = llm_response.strip()
+        
+        if cleaned_response.startswith('```json'):
+            cleaned_response = cleaned_response[7:]
+        if cleaned_response.startswith('```'):
+            cleaned_response = cleaned_response[3:]
+        if cleaned_response.endswith('```'):
+            cleaned_response = cleaned_response[:-3]
+        
+        cleaned_response = cleaned_response.strip()
+        
+        # Try to extract and parse JSON
+        parsed_data = extract_json(cleaned_response)
+        
+        # Debug logging - print parsed output
+        print("\n" + "="*80)
+        print("PARSED JSON OUTPUT:")
+        print(parsed_data)
+        print("="*80 + "\n")
+        
+        # Normalize the LLM output into standard format
+        # This handles variations in field names, data types, cleans bad values
+        if parsed_data:
+            print("✓ JSON extracted - normalizing output...")
+            response_data = normalize_llm_output(parsed_data, cleaned_response)
+        else:
+            print("✗ JSON parsing failed - using fallback with raw output")
+            response_data = normalize_llm_output({}, cleaned_response)
+        
+        # Final debug logging
+        print("\n" + "="*80)
+        print("FINAL RESPONSE STRUCTURE:")
+        print(f"✓ testCases: {len(response_data.get('testCases', []))} items")
+        for idx, tc in enumerate(response_data.get('testCases', [])):
+            print(f"    [{idx}] {tc.get('title', 'N/A')} - {tc.get('type', 'N/A')}")
+        
+        print(f"\n✓ edgeCases: {len(response_data.get('edgeCases', []))} items")
+        for idx, ec in enumerate(response_data.get('edgeCases', [])):
+            print(f"    [{idx}] {ec.get('title', 'N/A')}")
+        
+        print(f"\n✓ code: {len(str(response_data.get('code', '')))} chars")
+        print("="*80 + "\n")
+        
+        return response_data
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"✗ Test case generation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Test case generation error: {str(e)}")
+
+
+# ============================================================================
+# FASTAPI ENDPOINTS
+# ============================================================================
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_frontend():
+    """
+    Serve the frontend HTML page.
+    """
+    return HTML_TEMPLATE
+
+
+@app.post("/generate", response_class=JSONResponse)
+async def generate_tests(
+    htmlFile: UploadFile = File(...),
+    userStory: str = Form(...)
+):
+    """
+    Main endpoint for generating test cases.
+    Accepts an HTML file and user story, returns generated test cases.
+    """
+    try:
+        # Validate file upload
+        if not htmlFile.filename.endswith('.html'):
+            raise HTTPException(status_code=400, detail="Please upload an HTML file")
+        
+        if htmlFile.size == 0:
+            raise HTTPException(status_code=400, detail="File is empty")
+        
+        if htmlFile.size > 5 * 1024 * 1024:  # 5MB limit
+            raise HTTPException(status_code=400, detail="File size exceeds 5MB limit")
+        
+        # Read HTML file
+        html_content = await htmlFile.read()
+        html_string = html_content.decode('utf-8')
+        
+        # Extract UI elements
+        ui_elements = extract_ui_elements(html_string)
+        
+        # Validate user story
+        if not userStory or len(userStory.strip()) == 0:
+            raise HTTPException(status_code=400, detail="User story cannot be empty")
+        
+        if len(userStory) > 5000:
+            raise HTTPException(status_code=400, detail="User story exceeds maximum length of 5000 characters")
+        
+        # Generate test cases using LLM
+        test_cases = await generate_test_cases(ui_elements, userStory)
+        
+        return {
+            "success": True,
+            "data": test_cases,
+            "extractedElements": ui_elements
+        }
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+
+
+# ============================================================================
+# FRONTEND HTML TEMPLATE
+# ============================================================================
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Test Case Generator</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.1);
+            overflow: hidden;
+        }
+        
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 30px;
+            text-align: center;
+        }
+        
+        .header h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+        }
+        
+        .header p {
+            font-size: 1.1em;
+            opacity: 0.9;
+        }
+        
+        .main-content {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 30px;
+            padding: 30px;
+        }
+        
+        .form-section {
+            display: flex;
+            flex-direction: column;
+        }
+        
+        .form-section h2 {
+            color: #333;
+            margin-bottom: 20px;
+            font-size: 1.5em;
+        }
+        
+        .form-group {
+            margin-bottom: 20px;
+            display: flex;
+            flex-direction: column;
+        }
+        
+        label {
+            color: #333;
+            font-weight: 600;
+            margin-bottom: 8px;
+            font-size: 0.95em;
+        }
+        
+        input[type="file"],
+        textarea {
+            padding: 12px;
+            border: 2px solid #e0e0e0;
+            border-radius: 5px;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            font-size: 0.95em;
+            transition: border-color 0.3s;
+        }
+        
+        input[type="file"]:focus,
+        textarea:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+        
+        textarea {
+            min-height: 150px;
+            resize: vertical;
+        }
+        
+        button {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 12px 30px;
+            border: none;
+            border-radius: 5px;
+            font-size: 1em;
+            font-weight: 600;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+            margin-top: 10px;
+        }
+        
+        button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+        }
+        
+        button:active {
+            transform: translateY(0);
+        }
+        
+        button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+        }
+        
+        .results-section {
+            grid-column: 1 / -1;
+            margin-top: 30px;
+            border-top: 2px solid #e0e0e0;
+            padding-top: 30px;
+        }
+        
+        .results-section h2 {
+            color: #333;
+            margin-bottom: 20px;
+            font-size: 1.5em;
+        }
+        
+        .tabs {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+            border-bottom: 2px solid #e0e0e0;
+        }
+        
+        .tab-button {
+            background: none;
+            color: #666;
+            border: none;
+            padding: 10px 20px;
+            cursor: pointer;
+            font-size: 1em;
+            font-weight: 600;
+            border-bottom: 3px solid transparent;
+            transition: all 0.3s;
+            margin: 0;
+            margin-bottom: -2px;
+        }
+        
+        .tab-button.active {
+            color: #667eea;
+            border-bottom-color: #667eea;
+        }
+        
+        .tab-content {
+            display: none;
+        }
+        
+        .tab-content.active {
+            display: block;
+        }
+        
+        .test-case,
+        .edge-case {
+            background: #f5f5f5;
+            border-left: 4px solid #667eea;
+            padding: 15px;
+            margin-bottom: 15px;
+            border-radius: 5px;
+        }
+        
+        .test-case h4,
+        .edge-case h4 {
+            color: #333;
+            margin-bottom: 8px;
+        }
+        
+        .test-case p,
+        .edge-case p {
+            color: #666;
+            margin-bottom: 8px;
+            line-height: 1.5;
+        }
+        
+        .test-case ul,
+        .edge-case ul {
+            margin-left: 20px;
+            color: #666;
+        }
+        
+        .test-case li,
+        .edge-case li {
+            margin-bottom: 5px;
+        }
+        
+        .code-block {
+            background: #2d2d2d;
+            color: #f8f8f2;
+            padding: 15px;
+            border-radius: 5px;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 0.9em;
+            line-height: 1.5;
+        }
+        
+        .loading {
+            display: none;
+            text-align: center;
+            padding: 20px;
+            color: #667eea;
+            font-weight: 600;
+        }
+        
+        .loading.show {
+            display: block;
+        }
+        
+        .spinner {
+            border: 3px solid #f3f3f3;
+            border-top: 3px solid #667eea;
+            border-radius: 50%;
+            width: 30px;
+            height: 30px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 10px;
+        }
+        
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        
+        .error {
+            background: #ffebee;
+            color: #c62828;
+            padding: 15px;
+            border-radius: 5px;
+            border-left: 4px solid #c62828;
+            margin-bottom: 20px;
+        }
+        
+        .success {
+            background: #e8f5e9;
+            color: #2e7d32;
+            padding: 15px;
+            border-radius: 5px;
+            border-left: 4px solid #2e7d32;
+            margin-bottom: 20px;
+        }
+        
+        .empty-state {
+            text-align: center;
+            color: #999;
+            padding: 40px;
+        }
+        
+        @media (max-width: 768px) {
+            .main-content {
+                grid-template-columns: 1fr;
+            }
+            
+            .header h1 {
+                font-size: 1.8em;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🤖 AI Test Case Generator</h1>
+            <p>Automatically generate comprehensive test cases from your HTML forms using AI</p>
+        </div>
+        
+        <div class="main-content">
+            <!-- Form Section -->
+            <div class="form-section">
+                <h2>Upload & Generate</h2>
+                
+                <form id="testForm" enctype="multipart/form-data">
+                    <div class="form-group">
+                        <label for="htmlFile">HTML File Upload</label>
+                        <input type="file" id="htmlFile" name="htmlFile" accept=".html" required>
+                        <small style="color: #999; margin-top: 5px;">Upload your HTML form file (max 5MB)</small>
+                    </div>
+                    
+                    <div class="form-group">
+                        <label for="userStory">User Story</label>
+                        <textarea id="userStory" name="userStory" placeholder="Describe the functionality of your form. Example: This form allows users to register for a new account with email, password, and personal information." required></textarea>
+                        <small style="color: #999; margin-top: 5px;">Describe what your form does and its intended functionality</small>
+                    </div>
+                    
+                    <button type="submit" id="generateBtn">Generate Test Cases</button>
+                </form>
+            </div>
+            
+            <!-- Results Preview Section -->
+            <div class="form-section">
+                <h2>Extracted Elements</h2>
+                <div id="elementsPreview" class="empty-state">
+                    Upload an HTML file to see extracted UI elements
+                </div>
+            </div>
+            
+            <!-- Results Section -->
+            <div class="results-section" id="resultsSection" style="display: none;">
+                <div id="message"></div>
+                <div class="loading" id="loading">
+                    <div class="spinner"></div>
+                    <p>Generating test cases with AI... This may take a moment.</p>
+                </div>
+                
+                <div id="results" style="display: none;">
+                    <div class="tabs">
+                        <button class="tab-button active" onclick="switchTab('test-cases')">Test Cases</button>
+                        <button class="tab-button" onclick="switchTab('edge-cases')">Edge Cases</button>
+                        <button class="tab-button" onclick="switchTab('code')">Generated Code</button>
+                    </div>
+                    
+                    <!-- Test Cases Tab -->
+                    <div id="test-cases" class="tab-content active">
+                        <div id="testCasesContainer"></div>
+                    </div>
+                    
+                    <!-- Edge Cases Tab -->
+                    <div id="edge-cases" class="tab-content">
+                        <div id="edgeCasesContainer"></div>
+                    </div>
+                    
+                    <!-- Code Tab -->
+                    <div id="code" class="tab-content">
+                        <pre id="codeContainer" class="code-block"></pre>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        // Handle form submission
+        document.getElementById('testForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const htmlFile = document.getElementById('htmlFile').files[0];
+            const userStory = document.getElementById('userStory').value;
+            
+            if (!htmlFile) {
+                showMessage('Please select an HTML file', 'error');
+                return;
+            }
+            
+            if (!userStory.trim()) {
+                showMessage('Please enter a user story', 'error');
+                return;
+            }
+            
+            // Show results section and loading state
+            document.getElementById('resultsSection').style.display = 'block';
+            document.getElementById('loading').classList.add('show');
+            document.getElementById('results').style.display = 'none';
+            document.getElementById('message').innerHTML = '';
+            
+            // Prepare form data
+            const formData = new FormData();
+            formData.append('htmlFile', htmlFile);
+            formData.append('userStory', userStory);
+            
+            try {
+                // Call API
+                const response = await fetch('/generate', {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                const data = await response.json();
+                
+                // Debug logging
+                console.log('Response data:', data);
+                
+                if (!response.ok) {
+                    throw new Error(data.detail || 'Failed to generate test cases');
+                }
+                
+                // Hide loading and display results
+                document.getElementById('loading').classList.remove('show');
+                document.getElementById('results').style.display = 'block';
+                
+                // Display extracted elements
+                displayExtractedElements(data.extractedElements);
+                
+                // Display test cases with safe checks
+                displayTestCases(data.data);
+                displayEdgeCases(data.data);
+                displayCode(data.data);
+                
+                showMessage('Test cases generated successfully!', 'success');
+            } catch (error) {
+                document.getElementById('loading').classList.remove('show');
+                showMessage('Error: ' + error.message, 'error');
+                console.error('Error:', error);
+            }
+        });
+        
+        // Display extracted UI elements
+        function displayExtractedElements(elements) {
+            let html = '';
+            
+            if (elements.inputs.length > 0) {
+                html += '<h4 style="color: #333; margin-bottom: 10px;">Input Fields:</h4>';
+                html += '<ul style="margin-left: 20px; color: #666;">';
+                elements.inputs.forEach(input => {
+                    html += `<li>${input.type} - ${input.name || input.id || 'unnamed'}</li>`;
+                });
+                html += '</ul>';
+            }
+            
+            if (elements.buttons.length > 0) {
+                html += '<h4 style="color: #333; margin: 15px 0 10px;">Buttons:</h4>';
+                html += '<ul style="margin-left: 20px; color: #666;">';
+                elements.buttons.forEach(button => {
+                    html += `<li>${button.text || button.id || 'unnamed'}</li>`;
+                });
+                html += '</ul>';
+            }
+            
+            if (elements.links.length > 0) {
+                html += '<h4 style="color: #333; margin: 15px 0 10px;">Links:</h4>';
+                html += '<ul style="margin-left: 20px; color: #666;">';
+                elements.links.forEach(link => {
+                    html += `<li>${link.text || link.href}</li>`;
+                });
+                html += '</ul>';
+            }
+            
+            document.getElementById('elementsPreview').innerHTML = html || 'No UI elements found';
+        }
+        
+        // Display test cases
+        function displayTestCases(data) {
+            let html = '';
+            const testCases = (data && data.testCases) || [];
+            
+            if (!Array.isArray(testCases) || testCases.length === 0) {
+                html = '<p class="empty-state">No test cases generated</p>';
+            } else {
+                testCases.forEach(tc => {
+                    const steps = (tc && tc.steps && Array.isArray(tc.steps)) ? tc.steps : [];
+                    html += `
+                        <div class="test-case">
+                            <h4>${tc.id || 'N/A'} - ${tc.title || 'Untitled'}</h4>
+                            <p><strong>Type:</strong> ${tc.type || 'unknown'}</p>
+                            <p><strong>Description:</strong> ${tc.description || 'N/A'}</p>
+                            <p><strong>Steps:</strong></p>
+                            <ul>${steps.map(s => `<li>${s}</li>`).join('')}</ul>
+                            <p><strong>Expected Result:</strong> ${tc.expectedResult || 'N/A'}</p>
+                        </div>
+                    `;
+                });
+            }
+            
+            document.getElementById('testCasesContainer').innerHTML = html;
+        }
+        
+        // Display edge cases
+        function displayEdgeCases(data) {
+            let html = '';
+            const edgeCases = (data && data.edgeCases) || [];
+            
+            if (!Array.isArray(edgeCases) || edgeCases.length === 0) {
+                html = '<p class="empty-state">No edge cases generated</p>';
+            } else {
+                edgeCases.forEach(ec => {
+                    html += `
+                        <div class="edge-case">
+                            <h4>${ec.id || 'N/A'} - ${ec.title || 'Untitled'}</h4>
+                            <p><strong>Severity:</strong> ${ec.severity || 'unknown'}</p>
+                            <p><strong>Description:</strong> ${ec.description || 'N/A'}</p>
+                            <p><strong>Scenario:</strong> ${ec.scenario || 'N/A'}</p>
+                            <p><strong>Expected Behavior:</strong> ${ec.expectedBehavior || 'N/A'}</p>
+                        </div>
+                    `;
+                });
+            }
+            
+            document.getElementById('edgeCasesContainer').innerHTML = html;
+        }
+        
+        // Display generated code
+        function displayCode(data) {
+            const codeContainer = document.getElementById('codeContainer');
+            const code = (data && data.code) || '';
+            codeContainer.textContent = code || 'No code generated';
+        }
+        
+        // Show message (success or error)
+        function showMessage(message, type) {
+            const messageDiv = document.getElementById('message');
+            const className = type === 'error' ? 'error' : 'success';
+            messageDiv.innerHTML = `<div class="${className}">${message}</div>`;
+        }
+        
+        // Switch between tabs
+        function switchTab(tabName) {
+            // Hide all tab content
+            document.querySelectorAll('.tab-content').forEach(tab => {
+                tab.classList.remove('active');
+            });
+            
+            // Remove active class from all buttons
+            document.querySelectorAll('.tab-button').forEach(btn => {
+                btn.classList.remove('active');
+            });
+            
+            // Show selected tab and activate button
+            document.getElementById(tabName).classList.add('active');
+            event.target.classList.add('active');
+        }
+    </script>
+</body>
+</html>
+"""
+
+# ============================================================================
+# Application Entry Point
+# ============================================================================
+
+if __name__ == "__main__":
+    print("Starting AI Test Case Generator...")
+    print("Run with: uvicorn main:app --reload")
+    print("Access at: http://localhost:8000")
